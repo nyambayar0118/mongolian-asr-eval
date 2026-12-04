@@ -10,6 +10,7 @@ Evaluation of speech recognition (ASR) models on spontaneous Mongolian (Khalkha,
 | `run_eval.py` | Runs any single model through the same chunking, normalisation, scoring and timing as `main.py` |
 | `asr_kaggle_tests.ipynb` | Kaggle notebook (2× T4) that tests every model with `run_eval.py` |
 | `asr_kaggle_bigger_models_lm.ipynb` | Kaggle notebook: bigger Omnilingual models + KenLM language model for CTC models |
+| `asr_kaggle_buzzasr_settings.ipynb` | Kaggle notebook: BuzzASR beam size × chunk length comparison |
 | `build_lm.py` | Builds Mongolian KenLM models (Wikipedia + HPLT web text, test transcripts excluded) |
 | `lm_decode.py` | KenLM beam-search decoding for CTC models (pyctcdecode), used by `run_eval.py --lm` |
 

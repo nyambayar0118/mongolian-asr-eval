@@ -303,6 +303,7 @@ def main():
     p.add_argument("--lm-alpha", type=float, default=0.5, help="LM weight")
     p.add_argument("--lm-beta", type=float, default=1.0, help="word insertion bonus")
     p.add_argument("--lm-beam", type=int, default=64)
+    p.add_argument("--tag", default="", help="suffix for the output folder, e.g. b1_c6-12 (settings tests)")
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--device-id", default="")
     p.add_argument("--run-id", default="")
@@ -311,7 +312,7 @@ def main():
     args = p.parse_args()
 
     cfg = MODELS[args.model]
-    name = args.model + ("+lm" if args.lm else "")
+    name = args.model + ("+lm" if args.lm else "") + (f"_{args.tag}" if args.tag else "")
     if args.lm and (cfg["arch"] != "CTC" or cfg["family"] == "omni_ctc"):
         raise SystemExit(f"--lm works with mms-1b-all and omni-ctc-300m-v2/1b/3b, not {args.model}")
     out = Path(args.out_dir) / name
