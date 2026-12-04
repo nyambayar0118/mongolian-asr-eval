@@ -44,7 +44,7 @@ MODELS = {
     "blgn94-small":           dict(family="whisper", id="Blgn94/whisper-small-mn-v3", arch="AED", language="mongolian", chunk=(6, 12)),
     "mms-1b-all":             dict(family="mms", id="facebook/mms-1b-all", arch="CTC", lang="mon", chunk=(15, 25)),
     "omni-ctc":               dict(family="omni_ctc", id="Omnilingual CTC 300M", arch="CTC", chunk=(15, 25)),
-    "omni-llm-1b":            dict(family="omni_llm", id="omniASR_LLM_1B_v2", arch="Speech LLM", lang="khk_Cyrl", chunk=(15, 25)),
+    "omni-llm-1b":            dict(family="omni_llm", id="omniASR_LLM_1B_v2", arch="Speech LLM", lang="mon_Cyrl", chunk=(15, 25)),
 }
 
 OMNI_CTC_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
