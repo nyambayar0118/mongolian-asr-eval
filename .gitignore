@@ -1,0 +1,26 @@
+# audio, models, outputs
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.ogg
+*.opus
+*.webm
+*.onnx
+*.safetensors
+*.bin
+*.pt
+*.tar.bz2
+outputs/
+ASR-models/
+buzzasr-ct2-int8/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+mn-asr/
+
+# secrets
+.env
+*.token

@@ -1,0 +1,8 @@
+torch
+transformers
+librosa
+soundfile
+numpy
+sherpa-onnx
+psutil
+# optional: anthropic (LLM via API), omnilingual-asr (omni-llm-1b)
