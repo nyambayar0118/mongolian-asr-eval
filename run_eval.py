@@ -10,6 +10,14 @@ Models (--model):
   mms-1b-all              facebook/mms-1b-all  (adapter "mon")  CTC
   omni-ctc                Omnilingual CTC 300M int8 (sherpa-onnx, CPU)  CTC
   omni-llm-1b             omniASR_LLM_1B_v2 (pip omnilingual-asr)        Speech LLM
+  omni-ctc-300m-v2        omniASR_CTC_300M_v2 (pip omnilingual-asr, GPU)  CTC   (~2 GB VRAM)
+  omni-ctc-1b             omniASR_CTC_1B_v2                               CTC   (~3 GB VRAM)
+  omni-ctc-3b             omniASR_CTC_3B_v2                               CTC   (~8 GB VRAM)
+  omni-llm-3b             omniASR_LLM_3B_v2                               Speech LLM (~10 GB VRAM)
+  (7B models need ~15-17 GB and do not fit a 16 GB Kaggle T4.)
+
+Language model (CTC models only: mms-1b-all, omni-ctc-*-v2/1b/3b):
+  --lm DIR   KenLM folder from build_lm.py; results go to "<model>+lm/" so they sit next to greedy ones.
 
 Outputs (in --out-dir):
   <model>/<clip>.txt        transcript per clip
@@ -45,6 +53,10 @@ MODELS = {
     "mms-1b-all":             dict(family="mms", id="facebook/mms-1b-all", arch="CTC", lang="mon", chunk=(15, 25)),
     "omni-ctc":               dict(family="omni_ctc", id="Omnilingual CTC 300M", arch="CTC", chunk=(15, 25)),
     "omni-llm-1b":            dict(family="omni_llm", id="omniASR_LLM_1B_v2", arch="Speech LLM", lang="mon_Cyrl", chunk=(15, 25)),
+    "omni-ctc-300m-v2":       dict(family="omni_llm", id="omniASR_CTC_300M_v2", arch="CTC", lang=None, chunk=(15, 25)),
+    "omni-ctc-1b":            dict(family="omni_llm", id="omniASR_CTC_1B_v2", arch="CTC", lang=None, chunk=(15, 25)),
+    "omni-ctc-3b":            dict(family="omni_llm", id="omniASR_CTC_3B_v2", arch="CTC", lang=None, chunk=(15, 25)),
+    "omni-llm-3b":            dict(family="omni_llm", id="omniASR_LLM_3B_v2", arch="Speech LLM", lang="mon_Cyrl", chunk=(15, 25)),
 }
 
 OMNI_CTC_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
@@ -118,6 +130,17 @@ class MMSBackend:
         cuda_sync()
         self.load_s = time.perf_counter() - t0
         self.note = f"adapter {cfg['lang']}, greedy CTC"
+        self.lm = None
+        if args.lm:
+            from lm_decode import LMDecoder, make_labels
+            tok = self.proc.tokenizer
+            n = self.model.lm_head.out_features
+            inv = {i: t for t, i in tok.get_vocab().items()}
+            strings = [inv.get(i, "<x>") for i in range(n)]
+            space = next((i for i, t in enumerate(strings) if t == tok.word_delimiter_token), None)
+            labels = make_labels(strings, blank_id=tok.pad_token_id, space_id=space)
+            self.lm = LMDecoder(labels, args.lm, args.lm_alpha, args.lm_beta, args.lm_beam)
+            self.note = f"adapter {cfg['lang']}, {self.lm.desc}"
 
     def transcribe(self, audio):
         out = []
@@ -125,7 +148,11 @@ class MMSBackend:
             inputs = self.proc(seg, sampling_rate=SR, return_tensors="pt").to(self.device)
             with self.torch.no_grad():
                 logits = self.model(**inputs).logits
-            out.append(self.proc.decode(self.torch.argmax(logits, dim=-1)[0]).strip())
+            if self.lm:
+                lp = self.torch.log_softmax(logits[0].float(), dim=-1).cpu().numpy()
+                out.append(self.lm.decode(lp))
+            else:
+                out.append(self.proc.decode(self.torch.argmax(logits, dim=-1)[0]).strip())
         return "\n".join(t for t in out if t)
 
 
@@ -174,7 +201,7 @@ def download_omni_ctc(base: Path) -> Path:
 
 
 class OmniLLMBackend:
-    """Meta Omnilingual LLM-ASR (pip install omnilingual-asr). Max 40 s per input."""
+    """Meta Omnilingual CTC / LLM-ASR via pip omnilingual-asr. Max 40 s per input."""
     def __init__(self, cfg, args):
         import torch
         from omnilingual_asr.models.inference.pipeline import ASRInferencePipeline
@@ -190,12 +217,48 @@ class OmniLLMBackend:
         self.pipe = ASRInferencePipeline(model_card=cfg["id"], device="cuda" if gpu else "cpu", dtype=dtype)
         cuda_sync()
         self.load_s = time.perf_counter() - t0
-        self.note = f"lang={self.lang}, batch {self.batch}"
+        self.note = f"lang={self.lang}, batch {self.batch}" if self.lang else f"greedy CTC, batch {self.batch}"
+        self.lm, self.lm_args = None, None
+        if args.lm:
+            if cfg["arch"] != "CTC":
+                raise SystemExit("--lm only works with CTC models")
+            self.lm_args = (args.lm, args.lm_alpha, args.lm_beta, args.lm_beam)
+            self.pipe._apply_model_wav2vec2asr = self._apply_ctc_with_lm  # replaces greedy decoding
+
+    def _setup_lm(self, log_probs):
+        """Build decoder labels from the model's own tokenizer (needs one real batch to find blank)."""
+        from lm_decode import LMDecoder, make_labels
+        torch, dec = self.torch, self.pipe.token_decoder
+        n = log_probs.shape[-1]
+        strings = [dec(torch.tensor([i])) for i in range(n)]
+        counts = torch.bincount(log_probs.argmax(-1).flatten().cpu(), minlength=n)
+        blank = next(int(i) for i in counts.argsort(descending=True) if strings[int(i)] == "")
+        a = strings.index("а") if "а" in strings else strings.index("a")
+        space = next((i for i, t in enumerate(strings)
+                      if i != blank and t.strip() in ("", "▁") and " " in dec(torch.tensor([a, i, a]))), None)
+        if space is None:
+            raise RuntimeError("could not find the word-separator token")
+        self.lm = LMDecoder(make_labels(strings, blank, space), *self.lm_args)
+        self.note = f"{self.lm.desc}, batch {self.batch}"
+
+    def _apply_ctc_with_lm(self, batch):
+        import omnilingual_asr.models.inference.pipeline as P
+        torch = self.torch
+        with torch.inference_mode():
+            layout = P.BatchLayout(batch.source_seqs.shape, seq_lens=batch.source_seq_lens,
+                                   device=batch.source_seqs.device)
+            logits, layout_out = self.pipe.model(batch.source_seqs, layout)
+            lp = torch.log_softmax(logits.float(), dim=-1)
+        if self.lm is None:
+            self._setup_lm(lp)
+        lp = lp.cpu().numpy()
+        return [self.lm.decode(lp[i][: layout_out.seq_lens[i]]) for i in range(lp.shape[0])]
 
     def transcribe(self, audio):
         segs = [{"waveform": self.torch.from_numpy(np.ascontiguousarray(s)), "sample_rate": SR}
                 for s in segments(audio, self.chunk)]
-        texts = self.pipe.transcribe(segs, lang=[self.lang] * len(segs), batch_size=self.batch)
+        lang = [self.lang] * len(segs) if self.lang else None
+        texts = self.pipe.transcribe(segs, lang=lang, batch_size=self.batch)
         return "\n".join(t.strip() for t in texts if t and t.strip())
 
 
@@ -236,6 +299,10 @@ def main():
     p.add_argument("--batch", type=int, default=0, help="chunks per forward pass (0 = auto)")
     p.add_argument("--chunk", type=float, nargs=2, default=None, metavar=("MIN", "MAX"))
     p.add_argument("--omni-dir", default="", help="extracted sherpa-onnx Omnilingual CTC folder")
+    p.add_argument("--lm", default="", help="KenLM folder from build_lm.py (CTC models only)")
+    p.add_argument("--lm-alpha", type=float, default=0.5, help="LM weight")
+    p.add_argument("--lm-beta", type=float, default=1.0, help="word insertion bonus")
+    p.add_argument("--lm-beam", type=int, default=64)
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--device-id", default="")
     p.add_argument("--run-id", default="")
@@ -244,13 +311,16 @@ def main():
     args = p.parse_args()
 
     cfg = MODELS[args.model]
-    out = Path(args.out_dir) / args.model
+    name = args.model + ("+lm" if args.lm else "")
+    if args.lm and (cfg["arch"] != "CTC" or cfg["family"] == "omni_ctc"):
+        raise SystemExit(f"--lm works with mms-1b-all and omni-ctc-300m-v2/1b/3b, not {args.model}")
+    out = Path(args.out_dir) / name
     out.mkdir(parents=True, exist_ok=True)
     exts = {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus", ".webm"}
     files = sorted(f for f in Path(args.audio_dir).iterdir() if f.suffix.lower() in exts)
     files = files[: args.limit] if args.limit else files
     todo = [f for f in files if args.overwrite or not (out / f"{f.stem}.txt").exists()]
-    print(f"{args.model}: {len(files)} clips, {len(todo)} to transcribe")
+    print(f"{name}: {len(files)} clips, {len(todo)} to transcribe")
 
     timings = load_timings(out / "timings.csv")
     backend = None
@@ -294,7 +364,7 @@ def main():
         if rows:
             save_csv(out / "results.csv", rows, ["file", "cer", "wer"])
             cer_wer = (float(np.mean([r["cer"] for r in rows])), float(np.mean([r["wer"] for r in rows])))
-            print(f"\n{args.model}: CER {cer_wer[0]:.2%}  WER {cer_wer[1]:.2%}  ({len(rows)} clips)")
+            print(f"\n{name}: CER {cer_wer[0]:.2%}  WER {cer_wer[1]:.2%}  ({len(rows)} clips)")
 
     # Summary row (only timings from this run's clips)
     per = [(float(timings[f.stem]["seconds"]), float(timings[f.stem]["audio_s"]))
@@ -308,7 +378,7 @@ def main():
     chunk = args.chunk or cfg["chunk"]
     row = {
         "Run ID": next_run_id(args.run_id, 0), "Огноо": datetime.now().strftime("%Y-%m-%d"),
-        "Загвар": cfg["id"], "Архитектур": cfg["arch"], "Төхөөрөмж": args.device_id,
+        "Загвар": cfg["id"] + (" + KenLM" if args.lm else ""), "Архитектур": cfg["arch"], "Төхөөрөмж": args.device_id,
         "CER (%)": round(cer_wer[0] * 100, 2) if cer_wer else "",
         "WER (%)": round(cer_wer[1] * 100, 2) if cer_wer else "",
         "RTF": round(st["rtf"], 4), "Сек / клип": round(st["mean_s"], 2),

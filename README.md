@@ -1,7 +1,6 @@
 # mongolian-asr-eval
 
-Evaluation of speech recognition (ASR) models on spontaneous Mongolian (Khalkha, Cyrillic) speech,
-plus a pipeline that merges two ASR outputs with an LLM.
+Evaluation of speech recognition (ASR) models on spontaneous Mongolian (Khalkha, Cyrillic) speech.
 
 ## Files
 
@@ -10,6 +9,9 @@ plus a pipeline that merges two ASR outputs with an LLM.
 | `main.py` | Pipeline: BuzzASR + Omnilingual CTC → LLM correction (Claude). Measures CER/WER and speed |
 | `run_eval.py` | Runs any single model through the same chunking, normalisation, scoring and timing as `main.py` |
 | `asr_kaggle_tests.ipynb` | Kaggle notebook (2× T4) that tests every model with `run_eval.py` |
+| `asr_kaggle_bigger_models_lm.ipynb` | Kaggle notebook: bigger Omnilingual models + KenLM language model for CTC models |
+| `build_lm.py` | Builds Mongolian KenLM models (Wikipedia + HPLT web text, test transcripts excluded) |
+| `lm_decode.py` | KenLM beam-search decoding for CTC models (pyctcdecode), used by `run_eval.py --lm` |
 
 ## Models (`run_eval.py --model ...`)
 
@@ -22,6 +24,15 @@ plus a pipeline that merges two ASR outputs with an LLM.
 | `mms-1b-all` | facebook/mms-1b-all (adapter `mon`, non-commercial license) | CTC |
 | `omni-ctc` | Omnilingual CTC 300M int8 (sherpa-onnx, CPU) | CTC |
 | `omni-llm-1b` | omniASR_LLM_1B_v2 (`pip install omnilingual-asr`) | Speech LLM |
+| `omni-ctc-300m-v2` | omniASR_CTC_300M_v2 (GPU) | CTC |
+| `omni-ctc-1b` | omniASR_CTC_1B_v2 (~3 GB VRAM) | CTC |
+| `omni-ctc-3b` | omniASR_CTC_3B_v2 (~8 GB VRAM) | CTC |
+| `omni-llm-3b` | omniASR_LLM_3B_v2 (~10 GB VRAM) | Speech LLM |
+
+The 7B Omnilingual models need ~15–17 GB of VRAM and don't fit a 16 GB Kaggle T4.
+
+**Language model:** add `--lm <folder from build_lm.py>` to `mms-1b-all` or `omni-ctc-300m-v2/1b/3b`.
+Results go to `outputs/<model>+lm/`, next to the plain (greedy) results.
 
 ## Usage
 
@@ -29,6 +40,10 @@ plus a pipeline that merges two ASR outputs with an LLM.
 pip install -r requirements.txt
 python run_eval.py --model blgn94-small --audio-dir data/audio --refs-dir data/refs --limit 10 --device-id D01
 python main.py --skip-llm --overwrite --device-id D01
+
+# language model (needs KenLM's lmplz/build_binary, pyctcdecode and kenlm)
+python build_lm.py --out lm --refs-dir data/refs --hplt-shards 1 --kenlm-bin kenlm/build/bin
+python run_eval.py --model omni-ctc-1b --lm lm --audio-dir data/audio --refs-dir data/refs
 ```
 
 Each run appends one row to `outputs/run_summary.csv`, in the same columns as the results sheet
