@@ -11,6 +11,7 @@ Evaluation of speech recognition (ASR) models on spontaneous Mongolian (Khalkha,
 | `asr_kaggle_tests.ipynb` | Kaggle notebook (2× T4) that tests every model with `run_eval.py` |
 | `asr_kaggle_bigger_models_lm.ipynb` | Kaggle notebook: bigger Omnilingual models + KenLM language model for CTC models |
 | `asr_kaggle_buzzasr_settings.ipynb` | Kaggle notebook: BuzzASR beam size × chunk length comparison |
+| `asr_kaggle_gemini.ipynb` | Kaggle notebook: Gemini API (3.8 Flash / 3.5 Transcribe) on the test clips |
 | `build_lm.py` | Builds Mongolian KenLM models (Wikipedia + HPLT web text, test transcripts excluded) |
 | `lm_decode.py` | KenLM beam-search decoding for CTC models (pyctcdecode), used by `run_eval.py --lm` |
 
@@ -29,6 +30,8 @@ Evaluation of speech recognition (ASR) models on spontaneous Mongolian (Khalkha,
 | `omni-ctc-1b` | omniASR_CTC_1B_v2 (~3 GB VRAM) | CTC |
 | `omni-ctc-3b` | omniASR_CTC_3B_v2 (~8 GB VRAM) | CTC |
 | `omni-llm-3b` | omniASR_LLM_3B_v2 (~10 GB VRAM) | Speech LLM |
+| `gemini-3.8-flash` | Gemini API, prompted (needs `GEMINI_API_KEY`) | LLM |
+| `gemini-3.5-transcribe` | Gemini API, dedicated speech-to-text, `mn-MN` | Speech LLM |
 
 The 7B Omnilingual models need ~15–17 GB of VRAM and don't fit a 16 GB Kaggle T4.
 

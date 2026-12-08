@@ -15,6 +15,8 @@ Models (--model):
   omni-ctc-3b             omniASR_CTC_3B_v2                               CTC   (~8 GB VRAM)
   omni-llm-3b             omniASR_LLM_3B_v2                               Speech LLM (~10 GB VRAM)
   (7B models need ~15-17 GB and do not fit a 16 GB Kaggle T4.)
+  gemini-3.8-flash        Google Gemini API, prompted                     LLM   (needs GEMINI_API_KEY)
+  gemini-3.5-transcribe   Google Gemini API, dedicated ASR (mn-MN)        Speech LLM
 
 Language model (CTC models only: mms-1b-all, omni-ctc-*-v2/1b/3b):
   --lm DIR   KenLM folder from build_lm.py; results go to "<model>+lm/" so they sit next to greedy ones.
@@ -57,6 +59,9 @@ MODELS = {
     "omni-ctc-1b":            dict(family="omni_llm", id="omniASR_CTC_1B_v2", arch="CTC", lang=None, chunk=(15, 25)),
     "omni-ctc-3b":            dict(family="omni_llm", id="omniASR_CTC_3B_v2", arch="CTC", lang=None, chunk=(15, 25)),
     "omni-llm-3b":            dict(family="omni_llm", id="omniASR_LLM_3B_v2", arch="Speech LLM", lang="mon_Cyrl", chunk=(15, 25)),
+    # Commercial API (needs GEMINI_API_KEY; whole clip per request, no chunking)
+    "gemini-3.8-flash":       dict(family="gemini", id="gemini-3.8-flash", arch="LLM", chunk=None),
+    "gemini-3.5-transcribe":  dict(family="gemini", id="gemini-3.5-transcribe", arch="Speech LLM", chunk=None),
 }
 
 OMNI_CTC_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
@@ -262,8 +267,94 @@ class OmniLLMBackend:
         return "\n".join(t.strip() for t in texts if t and t.strip())
 
 
+GEMINI_PROMPT = """You are creating reference transcripts for evaluating a Mongolian speech recognition model.
+
+Transcribe the speech in this audio clip exactly as spoken, in Mongolian Cyrillic script.
+Rules:
+- Verbatim: do not translate, summarize, paraphrase, or correct grammar.
+- Write numbers as spoken words (e.g. "хоёр мянга хорин дөрөв", not "2024").
+- Foreign words spoken in another language: write them in their usual script as heard.
+- Do not add speaker labels, timestamps, notes, or explanations.
+- If a word is truly unintelligible, write [?] in its place.
+- If the clip has no intelligible speech (only music, noise, silence), output exactly: <NO_SPEECH>
+
+Output only the transcript text."""
+
+
+class GeminiBackend:
+    """Google Gemini API: gemini-3.8-flash (prompted) or gemini-3.5-transcribe (dedicated ASR, mn-MN, verbatim).
+    Sends each whole clip as one request. Needs GEMINI_API_KEY (paid tier: free tier allows ~20-25 requests/day)."""
+    skip_warmup = True
+
+    def __init__(self, cfg, args):
+        import os
+        from google import genai
+        from google.genai import types
+        if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+            raise SystemExit("Set GEMINI_API_KEY")
+        t0 = time.perf_counter()
+        self.client, self.types, self.model = genai.Client(), types, cfg["id"]
+        self.load_s = time.perf_counter() - t0
+        self.precision, self.accel = "—", "API"
+        self.asr = "transcribe" in self.model
+        self.thinking = not self.asr  # try thinking_level="low"; dropped if the model rejects it
+        self.tokens = {"in": 0, "out": 0, "thinking": 0}
+        self.quota_gone = False
+
+    @property
+    def note(self):
+        mode = "VERBATIM, mn-MN" if self.asr else "prompted (numbers as words), temperature 0"
+        t = self.tokens
+        return (f"Gemini API, {mode}, whole clip per request; tokens in {t['in']}, out {t['out']}, "
+                f"thinking {t['thinking']}; хугацаанд сүлжээний саатал орсон")
+
+    def _config(self):
+        T = self.types
+        if self.asr:
+            return T.GenerateContentConfig(audio_transcription_config=T.AudioTranscriptionConfig(
+                language_codes=["mn-MN"], mode="VERBATIM"))
+        if self.thinking:
+            return T.GenerateContentConfig(temperature=0.0, thinking_config=T.ThinkingConfig(thinking_level="low"))
+        return T.GenerateContentConfig(temperature=0.0)
+
+    def transcribe(self, audio):
+        import io
+        import soundfile as sf
+        if self.quota_gone:
+            raise RuntimeError("daily quota exhausted - rerun later (finished clips are kept)")
+        buf = io.BytesIO()
+        sf.write(buf, audio, SR, format="WAV", subtype="PCM_16")
+        part = self.types.Part.from_bytes(data=buf.getvalue(), mime_type="audio/wav")
+        contents = [part] if self.asr else [GEMINI_PROMPT, part]
+        delay = 5.0
+        for attempt in range(6):
+            try:
+                resp = self.client.models.generate_content(model=self.model, contents=contents,
+                                                           config=self._config())
+                break
+            except Exception as ex:
+                msg = f"{type(ex).__name__}: {ex}"
+                if self.thinking and "thinking" in msg.lower() and ("400" in msg or "INVALID" in msg):
+                    self.thinking = False          # model doesn't take thinking_level: retry without
+                    continue
+                if "PerDay" in msg or "per day" in msg.lower():
+                    self.quota_gone = True
+                    raise RuntimeError("daily quota exhausted: " + msg[:300])
+                if attempt == 5:
+                    raise
+                time.sleep(60 if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) else delay)
+                delay = min(delay * 2, 60)
+        u = getattr(resp, "usage_metadata", None)
+        if u:
+            self.tokens["in"] += u.prompt_token_count or 0
+            self.tokens["out"] += u.candidates_token_count or 0
+            self.tokens["thinking"] += getattr(u, "thoughts_token_count", 0) or 0
+        text = (resp.text or "").strip()
+        return "" if text == "<NO_SPEECH>" else text
+
+
 BACKENDS = {"whisper": WhisperBackend, "mms": MMSBackend,
-            "omni_ctc": OmniCTCBackend, "omni_llm": OmniLLMBackend}
+            "omni_ctc": OmniCTCBackend, "omni_llm": OmniLLMBackend, "gemini": GeminiBackend}
 
 
 # --------------------------------------------------------------------------- #
@@ -329,7 +420,7 @@ def main():
         print(f"Loading {cfg['id']}...")
         backend = BACKENDS[cfg["family"]](cfg, args)
         print(f"  loaded in {backend.load_s:.1f}s ({backend.accel}, {backend.precision})")
-        if not args.no_warmup:
+        if not args.no_warmup and not getattr(backend, "skip_warmup", False):
             backend.transcribe(load_audio(todo[0])[: WARMUP_S * SR])
             try:
                 import torch
@@ -384,7 +475,7 @@ def main():
         "WER (%)": round(cer_wer[1] * 100, 2) if cer_wer else "",
         "RTF": round(st["rtf"], 4), "Сек / клип": round(st["mean_s"], 2),
         "Хурдасгуур": backend.accel, "Нарийвчлал": backend.precision,
-        "Chunk (сек)": f"{chunk[0]:g}–{chunk[1]:g}",
+        "Chunk (сек)": f"{chunk[0]:g}–{chunk[1]:g}" if chunk else "бүтэн клип",
         "Beam": args.beams if cfg["family"] == "whisper" else "—",
         "Тест өгөгдөл": args.test_set, "Клипийн тоо": st["clips"],
         "Аудио нийт (сек)": round(st["audio_s"], 1), "Боловсруулалт нийт (сек)": round(st["proc_s"], 1),

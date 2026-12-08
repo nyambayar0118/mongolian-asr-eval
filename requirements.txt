@@ -6,3 +6,4 @@ numpy
 sherpa-onnx
 psutil
 # optional: anthropic (LLM via API), omnilingual-asr (omni-llm-1b)
+google-genai  # only for the gemini-* models
