@@ -47,8 +47,10 @@ def find_models(outputs, refs, wanted):
     """Every sub-folder with transcripts for at least half of the reference clips."""
     models = {}
     for root in outputs:
-        for d in sorted(Path(root).iterdir()):
-            if not d.is_dir() or (wanted and d.name not in wanted):
+        root = Path(root)
+        cands = [root] + sorted(x for x in root.iterdir() if x.is_dir())   # a model folder itself, or its parent
+        for d in cands:
+            if wanted and d.name not in wanted:
                 continue
             have = {f.stem for f in d.glob("*.txt")} & set(refs)
             if len(have) >= max(1, len(refs) // 2):
@@ -141,7 +143,10 @@ def main():
     refs = {k: v for k, v in refs.items() if v}
     models = find_models(args.outputs, refs, set(args.models))
     if not models:
-        raise SystemExit("No model folders with transcripts for these references found.")
+        raise SystemExit("No model folders with transcripts for these references found.\n"
+                         f"  references: {len(refs)} .txt files, e.g. {sorted(refs)[:3]}\n"
+                         "  Check that --refs is the matching test set and the output .txt names match "
+                         "(same clip names).")
     print(f"{len(refs)} reference clips, {len(models)} models: {', '.join(models)}")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
