@@ -20,6 +20,7 @@ Models (--model):
   gemini-3.5-transcribe-live  same model family over the Live API         Speech LLM (no daily limit)
   speechmatics            Speechmatics batch API, language mn, enhanced   (needs SPEECHMATICS_API_KEY)
   chimege                 Chimege STT API, clips cut into 8-14 s pieces   (needs CHIMEGE_TOKEN; 15 s limit)
+  chimege-long            Chimege long-audio API, whole clip per job      (needs CHIMEGE_TOKEN of the long service)
 
 Language model (CTC models only: mms-1b-all, omni-ctc-*-v2/1b/3b):
   --lm DIR   KenLM folder from build_lm.py; results go to "<model>+lm/" so they sit next to greedy ones.
@@ -70,6 +71,8 @@ MODELS = {
     "speechmatics":           dict(family="speechmatics", id="Speechmatics (mn)", arch="Хаалттай ASR", chunk=None),
     # Chimege STT API: max 15 s per request -> clips are cut at pauses into 8-14 s pieces (needs CHIMEGE_TOKEN)
     "chimege":                dict(family="chimege", id="Chimege STT", arch="Хаалттай ASR", chunk=(8, 14)),
+    # Chimege long-audio API: whole clip per job (upload -> poll), needs CHIMEGE_TOKEN of the long service
+    "chimege-long":           dict(family="chimege_long", id="Chimege STT (урт)", arch="Хаалттай ASR", chunk=None),
 }
 
 OMNI_CTC_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
@@ -641,9 +644,93 @@ class ChimegeBackend:
         return " ".join(out)
 
 
+class ChimegeLongBackend:
+    """Chimege long-audio speech-to-text: upload the whole clip, get a job id (uuid), poll until done.
+    Endpoint and field names follow Chimege's public examples and are configurable
+    (--chimege-long-url, --chimege-poll-url); the response parsing accepts several common field names."""
+    skip_warmup = True
+
+    def __init__(self, cfg, args):
+        import os
+        import requests
+        token = os.environ.get("CHIMEGE_TOKEN")
+        if not token:
+            raise SystemExit("Set CHIMEGE_TOKEN (token of the long-audio service)")
+        t0 = time.perf_counter()
+        self.http = requests.Session()
+        self.http.headers.update({"Token": token, "Punctuate": "true"})
+        self.up_url, self.poll_url = args.chimege_long_url, args.chimege_poll_url
+        self.load_s = time.perf_counter() - t0
+        self.precision, self.accel = "—", "API"
+        self.jobs = 0
+
+    @property
+    def note(self):
+        return (f"Chimege long-audio API ({self.up_url}), whole clip per job, {self.jobs} jobs; "
+                f"хугацаанд илгээх, дараалал, сүлжээний саатал орсон")
+
+    def _call(self, method, url, **kw):
+        delay = 3
+        for attempt in range(6):
+            r = self.http.request(method, url, timeout=120, **kw)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 5:
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+                continue
+            r.encoding = "utf-8"
+            if r.status_code >= 400:
+                raise RuntimeError(f"Chimege {method} {url}: HTTP {r.status_code} {r.text[:300]}")
+            try:
+                return r.json()
+            except ValueError:
+                return r.text.strip()
+
+    @staticmethod
+    def _text(j):
+        for k in ("transcription", "text", "result", "transcript"):
+            if isinstance(j, dict) and isinstance(j.get(k), str):
+                return j[k]
+        return None
+
+    @staticmethod
+    def _done(j):
+        if not isinstance(j, dict):
+            return False
+        if "done" in j:
+            return bool(j["done"])
+        st = str(j.get("status", "")).lower()
+        return st in ("done", "finished", "completed", "success", "complete")
+
+    def transcribe(self, audio):
+        import io
+        import soundfile as sf
+        buf = io.BytesIO()
+        sf.write(buf, audio, SR, format="WAV", subtype="PCM_16")
+        j = self._call("POST", self.up_url, data=buf.getvalue(),
+                       headers={"Content-Type": "application/octet-stream"})
+        self.jobs += 1
+        if self._done(j) and self._text(j) is not None:          # answered directly
+            return " ".join(self._text(j).split())
+        uuid = (j.get("uuid") or j.get("id") or j.get("UUID")) if isinstance(j, dict) else str(j).strip('"')
+        if not uuid:
+            raise RuntimeError(f"Chimege upload: no job id in response {str(j)[:200]}")
+        wait, t0 = 1.0, time.perf_counter()
+        while True:
+            time.sleep(wait)
+            j = self._call("GET", self.poll_url, headers={"UUID": uuid})
+            if self._done(j):
+                return " ".join((self._text(j) or "").split())
+            if isinstance(j, dict) and str(j.get("status", "")).lower() in ("failed", "error"):
+                raise RuntimeError(f"Chimege job {uuid} failed: {str(j)[:200]}")
+            if time.perf_counter() - t0 > 900:
+                raise RuntimeError(f"Chimege job {uuid} not done after 15 min: {str(j)[:200]}")
+            wait = min(wait * 1.5, 5.0)
+
+
 BACKENDS = {"whisper": WhisperBackend, "mms": MMSBackend,
             "omni_ctc": OmniCTCBackend, "omni_llm": OmniLLMBackend, "gemini": GeminiBackend,
-            "gemini_live": GeminiLiveBackend, "speechmatics": SpeechmaticsBackend, "chimege": ChimegeBackend}
+            "gemini_live": GeminiLiveBackend, "speechmatics": SpeechmaticsBackend, "chimege": ChimegeBackend,
+            "chimege_long": ChimegeLongBackend}
 
 
 # --------------------------------------------------------------------------- #
@@ -692,6 +779,10 @@ def main():
                    help="Speechmatics accuracy level")
     p.add_argument("--chimege-url", default="https://api.chimege.com/v1.2/transcribe",
                    help="Chimege speech-to-text endpoint (check console.chimege.com docs)")
+    p.add_argument("--chimege-long-url", default="https://api.chimege.com/v1.2/stt-long",
+                   help="Chimege long-audio upload endpoint")
+    p.add_argument("--chimege-poll-url", default="https://api.chimege.com/v1.2/stt-long-transcript",
+                   help="Chimege long-audio result endpoint (job id sent in the UUID header)")
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--device-id", default="")
     p.add_argument("--run-id", default="")
