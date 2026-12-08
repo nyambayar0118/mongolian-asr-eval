@@ -21,6 +21,7 @@ Models (--model):
   speechmatics            Speechmatics batch API, language mn, enhanced   (needs SPEECHMATICS_API_KEY)
   chimege                 Chimege STT API, clips cut into 8-14 s pieces   (needs CHIMEGE_TOKEN; 15 s limit)
   chimege-long            Chimege long-audio API, whole clip per job      (needs CHIMEGE_TOKEN of the long service)
+  gpt-transcribe          OpenAI transcription API, language mn           (needs OPENAI_API_KEY)
 
 Language model (CTC models only: mms-1b-all, omni-ctc-*-v2/1b/3b):
   --lm DIR   KenLM folder from build_lm.py; results go to "<model>+lm/" so they sit next to greedy ones.
@@ -73,6 +74,8 @@ MODELS = {
     "chimege":                dict(family="chimege", id="Chimege STT", arch="Хаалттай ASR", chunk=(8, 14)),
     # Chimege long-audio API: whole clip per job (upload -> poll), needs CHIMEGE_TOKEN of the long service
     "chimege-long":           dict(family="chimege_long", id="Chimege STT (урт)", arch="Хаалттай ASR", chunk=None),
+    # OpenAI transcription API (needs OPENAI_API_KEY): whole clip per request
+    "gpt-transcribe":         dict(family="openai", id="gpt-transcribe", arch="Speech LLM (хаалттай)", chunk=None),
 }
 
 OMNI_CTC_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
@@ -727,10 +730,65 @@ class ChimegeLongBackend:
             wait = min(wait * 1.5, 5.0)
 
 
+class OpenAIBackend:
+    """OpenAI /v1/audio/transcriptions (gpt-transcribe). Whole clip per request, language hint "mn".
+    Needs OPENAI_API_KEY (API account with prepaid credit; the free tier can't use it)."""
+    skip_warmup = True
+    URL = "https://api.openai.com/v1/audio/transcriptions"
+
+    def __init__(self, cfg, args):
+        import os
+        import requests
+        key = os.environ.get("OPENAI_API_KEY")
+        if not key:
+            raise SystemExit("Set OPENAI_API_KEY")
+        t0 = time.perf_counter()
+        self.http = requests.Session()
+        self.http.headers["Authorization"] = f"Bearer {key}"
+        self.model = cfg["id"]
+        self.use_lang = True
+        self.load_s = time.perf_counter() - t0
+        self.precision, self.accel = "—", "API"
+        self.requests = 0
+
+    @property
+    def note(self):
+        return (f"OpenAI {self.model}, /v1/audio/transcriptions, "
+                f"{'language=mn' if self.use_lang else 'auto language'}, whole clip per request, "
+                f"{self.requests} requests; хугацаанд сүлжээний саатал орсон")
+
+    def transcribe(self, audio):
+        import io
+        import soundfile as sf
+        buf = io.BytesIO()
+        sf.write(buf, audio, SR, format="WAV", subtype="PCM_16")
+        wav = buf.getvalue()
+        delay = 3
+        for attempt in range(7):
+            data = {"model": self.model, "response_format": "json"}
+            if self.use_lang:
+                data["language"] = "mn"
+            r = self.http.post(self.URL, files={"file": ("clip.wav", wav, "audio/wav")}, data=data, timeout=120)
+            if r.status_code == 400 and self.use_lang and "language" in r.text.lower():
+                self.use_lang = False                 # model doesn't take the language hint: retry without
+                continue
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 6:
+                if "insufficient_quota" in r.text:
+                    raise SystemExit("OpenAI: insufficient_quota - add credit (Billing -> Add to credit balance)")
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+                continue
+            if r.status_code >= 400:
+                raise RuntimeError(f"OpenAI HTTP {r.status_code}: {r.text[:300]}")
+            self.requests += 1
+            return " ".join(str(r.json().get("text", "")).split())
+        raise RuntimeError("OpenAI: too many retries")
+
+
 BACKENDS = {"whisper": WhisperBackend, "mms": MMSBackend,
             "omni_ctc": OmniCTCBackend, "omni_llm": OmniLLMBackend, "gemini": GeminiBackend,
             "gemini_live": GeminiLiveBackend, "speechmatics": SpeechmaticsBackend, "chimege": ChimegeBackend,
-            "chimege_long": ChimegeLongBackend}
+            "chimege_long": ChimegeLongBackend, "openai": OpenAIBackend}
 
 
 # --------------------------------------------------------------------------- #

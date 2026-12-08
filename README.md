@@ -37,6 +37,7 @@ Evaluation of speech recognition (ASR) models on spontaneous Mongolian (Khalkha,
 | `gemini-3.5-transcribe` | Gemini API, dedicated speech-to-text, `mn-MN` | Speech LLM |
 | `speechmatics` | Speechmatics batch API, `mn`, enhanced (needs `SPEECHMATICS_API_KEY`) | Closed ASR |
 | `chimege` | Chimege STT API; clips cut at pauses into 8–14 s pieces (15 s limit), needs `CHIMEGE_TOKEN` | Closed ASR |
+| `gpt-transcribe` | OpenAI transcription API, `mn` (needs `OPENAI_API_KEY`) | Speech LLM |
 | `gemini-3.5-transcribe-live` | Same, over the streaming Live API (`--live-speed` to pace) | Speech LLM |
 
 The 7B Omnilingual models need ~15–17 GB of VRAM and don't fit a 16 GB Kaggle T4.
