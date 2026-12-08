@@ -19,6 +19,7 @@ Models (--model):
   gemini-3.5-transcribe   Google Gemini API, dedicated ASR (mn-MN)        Speech LLM (100 requests/day on Tier 1)
   gemini-3.5-transcribe-live  same model family over the Live API         Speech LLM (no daily limit)
   speechmatics            Speechmatics batch API, language mn, enhanced   (needs SPEECHMATICS_API_KEY)
+  chimege                 Chimege STT API, clips cut into 8-14 s pieces   (needs CHIMEGE_TOKEN; 15 s limit)
 
 Language model (CTC models only: mms-1b-all, omni-ctc-*-v2/1b/3b):
   --lm DIR   KenLM folder from build_lm.py; results go to "<model>+lm/" so they sit next to greedy ones.
@@ -67,6 +68,8 @@ MODELS = {
     "gemini-3.5-transcribe-live": dict(family="gemini_live", id="gemini-3.5-transcribe-live", arch="Speech LLM", chunk=None),
     # Speechmatics batch API (needs SPEECHMATICS_API_KEY)
     "speechmatics":           dict(family="speechmatics", id="Speechmatics (mn)", arch="Хаалттай ASR", chunk=None),
+    # Chimege STT API: max 15 s per request -> clips are cut at pauses into 8-14 s pieces (needs CHIMEGE_TOKEN)
+    "chimege":                dict(family="chimege", id="Chimege STT", arch="Хаалттай ASR", chunk=(8, 14)),
 }
 
 OMNI_CTC_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
@@ -571,9 +574,75 @@ class SpeechmaticsBackend:
         return " ".join(text.split())
 
 
+class ChimegeBackend:
+    """Chimege speech-to-text API (Mongolian). It accepts up to 15 s per request, so each clip is cut at the
+    quietest points into pieces of --chunk seconds (default 8-14 s, safely under 15 s), every piece is sent as
+    16 kHz mono 16-bit WAV, and the texts are joined. Needs CHIMEGE_TOKEN (from console.chimege.com).
+    URL / header names follow Chimege's public examples; check them against the console docs (--chimege-url)."""
+    skip_warmup = True
+
+    def __init__(self, cfg, args):
+        import os
+        import requests
+        token = os.environ.get("CHIMEGE_TOKEN")
+        if not token:
+            raise SystemExit("Set CHIMEGE_TOKEN")
+        t0 = time.perf_counter()
+        self.http = requests.Session()
+        self.http.headers.update({"Token": token, "Content-Type": "application/octet-stream",
+                                  "Punctuate": "true"})
+        self.url = args.chimege_url
+        self.chunk = args.chunk or cfg["chunk"]
+        if self.chunk[1] > 14.5:
+            raise SystemExit("Chimege accepts at most 15 s per request: use --chunk with a max of 14 or less")
+        self.load_s = time.perf_counter() - t0
+        self.precision, self.accel = "—", "API"
+        self.requests = 0
+
+    @property
+    def note(self):
+        return (f"Chimege API ({self.url}), {self.chunk[0]:g}-{self.chunk[1]:g} s pieces cut at pauses, "
+                f"{self.requests} requests; хугацаанд сүлжээний саатал орсон")
+
+    def _send(self, wav_bytes):
+        delay = 3
+        for attempt in range(6):
+            r = self.http.post(self.url, data=wav_bytes, timeout=60)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 5:
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+                continue
+            if r.status_code >= 400:
+                raise RuntimeError(f"Chimege HTTP {r.status_code}: {r.text[:300]}")
+            self.requests += 1
+            r.encoding = "utf-8"
+            body = r.text.strip()
+            if body.startswith("{"):
+                try:
+                    j = r.json()
+                    return str(j.get("text") or j.get("transcription") or j.get("result") or "")
+                except ValueError:
+                    pass
+            return body
+
+    def transcribe(self, audio):
+        import io
+        import soundfile as sf
+        out = []
+        for seg in segments(audio, self.chunk):
+            if len(seg) > 15 * SR:                  # safety: never send more than 15 s
+                seg = seg[: 15 * SR]
+            buf = io.BytesIO()
+            sf.write(buf, seg, SR, format="WAV", subtype="PCM_16")
+            text = self._send(buf.getvalue())
+            if text:
+                out.append(" ".join(text.split()))
+        return " ".join(out)
+
+
 BACKENDS = {"whisper": WhisperBackend, "mms": MMSBackend,
             "omni_ctc": OmniCTCBackend, "omni_llm": OmniLLMBackend, "gemini": GeminiBackend,
-            "gemini_live": GeminiLiveBackend, "speechmatics": SpeechmaticsBackend}
+            "gemini_live": GeminiLiveBackend, "speechmatics": SpeechmaticsBackend, "chimege": ChimegeBackend}
 
 
 # --------------------------------------------------------------------------- #
@@ -620,6 +689,8 @@ def main():
                    help="Speechmatics batch endpoint (EU default; US: https://us1.asr.api.speechmatics.com/v2)")
     p.add_argument("--sm-operating-point", default="enhanced", choices=["standard", "enhanced"],
                    help="Speechmatics accuracy level")
+    p.add_argument("--chimege-url", default="https://api.chimege.com/v1.2/transcribe",
+                   help="Chimege speech-to-text endpoint (check console.chimege.com docs)")
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--device-id", default="")
     p.add_argument("--run-id", default="")
