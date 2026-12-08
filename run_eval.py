@@ -18,6 +18,7 @@ Models (--model):
   gemini-3.8-flash        Google Gemini API, prompted                     LLM   (needs GEMINI_API_KEY)
   gemini-3.5-transcribe   Google Gemini API, dedicated ASR (mn-MN)        Speech LLM (100 requests/day on Tier 1)
   gemini-3.5-transcribe-live  same model family over the Live API         Speech LLM (no daily limit)
+  speechmatics            Speechmatics batch API, language mn, enhanced   (needs SPEECHMATICS_API_KEY)
 
 Language model (CTC models only: mms-1b-all, omni-ctc-*-v2/1b/3b):
   --lm DIR   KenLM folder from build_lm.py; results go to "<model>+lm/" so they sit next to greedy ones.
@@ -64,6 +65,8 @@ MODELS = {
     "gemini-3.8-flash":       dict(family="gemini", id="gemini-3.8-flash", arch="LLM", chunk=None),
     "gemini-3.5-transcribe":  dict(family="gemini", id="gemini-3.5-transcribe", arch="Speech LLM", chunk=None),
     "gemini-3.5-transcribe-live": dict(family="gemini_live", id="gemini-3.5-transcribe-live", arch="Speech LLM", chunk=None),
+    # Speechmatics batch API (needs SPEECHMATICS_API_KEY)
+    "speechmatics":           dict(family="speechmatics", id="Speechmatics (mn)", arch="Хаалттай ASR", chunk=None),
 }
 
 OMNI_CTC_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
@@ -500,9 +503,77 @@ class GeminiLiveBackend:
         return " ".join(p for p in parts if p), secs
 
 
+class SpeechmaticsBackend:
+    """Speechmatics batch API: one job per clip (upload WAV -> poll -> plain-text transcript).
+    Time per clip = upload + queue + processing + download. Needs SPEECHMATICS_API_KEY."""
+    skip_warmup = True
+
+    def __init__(self, cfg, args):
+        import os
+        import requests
+        self.key = os.environ.get("SPEECHMATICS_API_KEY")
+        if not self.key:
+            raise SystemExit("Set SPEECHMATICS_API_KEY")
+        t0 = time.perf_counter()
+        self.http = requests.Session()
+        self.http.headers["Authorization"] = f"Bearer {self.key}"
+        self.url = args.sm_url.rstrip("/")
+        self.op = args.sm_operating_point
+        self.config = {"type": "transcription",
+                       "transcription_config": {"language": "mn", "operating_point": self.op}}
+        self.load_s = time.perf_counter() - t0
+        self.precision, self.accel = "—", "API"
+        self.jobs = 0
+
+    @property
+    def note(self):
+        return (f"Speechmatics batch API, language mn, operating_point {self.op}, {self.url}; "
+                f"{self.jobs} jobs; хугацаанд илгээх, дараалал, сүлжээний саатал орсон")
+
+    def _request(self, method, path, **kw):
+        delay = 5
+        for attempt in range(6):
+            r = self.http.request(method, self.url + path, timeout=120, **kw)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 5:
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+                continue
+            if r.status_code >= 400:
+                raise RuntimeError(f"Speechmatics {method} {path}: HTTP {r.status_code} {r.text[:300]}")
+            return r
+
+    def transcribe(self, audio):
+        import io
+        import json
+        import soundfile as sf
+        buf = io.BytesIO()
+        sf.write(buf, audio, SR, format="WAV", subtype="PCM_16")
+        r = self._request("POST", "/jobs", files={"data_file": ("clip.wav", buf.getvalue(), "audio/wav")},
+                          data={"config": json.dumps(self.config)})
+        job = r.json()["id"]
+        self.jobs += 1
+        wait, t0 = 1.0, time.perf_counter()
+        while True:
+            time.sleep(wait)
+            st = self._request("GET", f"/jobs/{job}").json()["job"]["status"]
+            if st == "done":
+                break
+            if st in ("rejected", "deleted", "expired"):
+                raise RuntimeError(f"Speechmatics job {job} {st}")
+            if time.perf_counter() - t0 > 900:
+                raise RuntimeError(f"Speechmatics job {job} still '{st}' after 15 min")
+            wait = min(wait * 1.5, 5.0)
+        text = self._request("GET", f"/jobs/{job}/transcript", params={"format": "txt"}).text
+        try:
+            self._request("DELETE", f"/jobs/{job}")        # don't keep the audio on their side
+        except Exception:
+            pass
+        return " ".join(text.split())
+
+
 BACKENDS = {"whisper": WhisperBackend, "mms": MMSBackend,
             "omni_ctc": OmniCTCBackend, "omni_llm": OmniLLMBackend, "gemini": GeminiBackend,
-            "gemini_live": GeminiLiveBackend}
+            "gemini_live": GeminiLiveBackend, "speechmatics": SpeechmaticsBackend}
 
 
 # --------------------------------------------------------------------------- #
@@ -545,6 +616,10 @@ def main():
     p.add_argument("--tag", default="", help="suffix for the output folder, e.g. b1_c6-12 (settings tests)")
     p.add_argument("--live-speed", type=float, default=0,
                    help="gemini-3.5-transcribe-live: stream at N x real time (0 = as fast as possible)")
+    p.add_argument("--sm-url", default="https://asr.api.speechmatics.com/v2",
+                   help="Speechmatics batch endpoint (EU default; US: https://us1.asr.api.speechmatics.com/v2)")
+    p.add_argument("--sm-operating-point", default="enhanced", choices=["standard", "enhanced"],
+                   help="Speechmatics accuracy level")
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--device-id", default="")
     p.add_argument("--run-id", default="")
