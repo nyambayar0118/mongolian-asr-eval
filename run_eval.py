@@ -16,7 +16,8 @@ Models (--model):
   omni-llm-3b             omniASR_LLM_3B_v2                               Speech LLM (~10 GB VRAM)
   (7B models need ~15-17 GB and do not fit a 16 GB Kaggle T4.)
   gemini-3.8-flash        Google Gemini API, prompted                     LLM   (needs GEMINI_API_KEY)
-  gemini-3.5-transcribe   Google Gemini API, dedicated ASR (mn-MN)        Speech LLM
+  gemini-3.5-transcribe   Google Gemini API, dedicated ASR (mn-MN)        Speech LLM (100 requests/day on Tier 1)
+  gemini-3.5-transcribe-live  same model family over the Live API         Speech LLM (no daily limit)
 
 Language model (CTC models only: mms-1b-all, omni-ctc-*-v2/1b/3b):
   --lm DIR   KenLM folder from build_lm.py; results go to "<model>+lm/" so they sit next to greedy ones.
@@ -62,6 +63,7 @@ MODELS = {
     # Commercial API (needs GEMINI_API_KEY; whole clip per request, no chunking)
     "gemini-3.8-flash":       dict(family="gemini", id="gemini-3.8-flash", arch="LLM", chunk=None),
     "gemini-3.5-transcribe":  dict(family="gemini", id="gemini-3.5-transcribe", arch="Speech LLM", chunk=None),
+    "gemini-3.5-transcribe-live": dict(family="gemini_live", id="gemini-3.5-transcribe-live", arch="Speech LLM", chunk=None),
 }
 
 OMNI_CTC_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
@@ -401,8 +403,93 @@ class GeminiBackend:
         return (getattr(it, "output_text", "") or "").strip()
 
 
+class GeminiLiveBackend:
+    """gemini-3.5-transcribe-live over the Live API (WebSocket). Streams each clip as 16 kHz PCM in 100 ms
+    chunks (as fast as possible unless --live-speed is set), collects the finalized transcript segments.
+    Time per clip = until the last transcript segment arrives (the idle wait afterwards is not counted)."""
+    skip_warmup = True
+    IDLE_S = 4.0       # stop listening this long after the last message once all audio is sent
+    MAX_S = 120.0
+
+    def __init__(self, cfg, args):
+        import os
+        from google import genai
+        from google.genai import types
+        if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+            raise SystemExit("Set GEMINI_API_KEY")
+        t0 = time.perf_counter()
+        self.client, self.types, self.model = genai.Client(), types, cfg["id"]
+        self.load_s = time.perf_counter() - t0
+        self.precision, self.accel = "—", "API"
+        self.speed = args.live_speed
+        self.measured_s = None
+
+    @property
+    def note(self):
+        pace = f"streamed at {self.speed:g}x real time" if self.speed else "streamed as fast as possible"
+        return f"Gemini Live API, mn-MN, {pace}, 100 ms PCM chunks; хугацаанд сүлжээний саатал орсон"
+
+    def transcribe(self, audio):
+        import asyncio
+        pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+        last_err = None
+        for attempt in range(4):
+            try:
+                text, secs = asyncio.run(self._run(pcm))
+                self.measured_s = secs
+                return text
+            except Exception as ex:
+                last_err = ex
+                msg = str(ex)
+                time.sleep(60 if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) else 5 * (attempt + 1))
+        raise last_err
+
+    async def _run(self, pcm):
+        import asyncio
+        T = self.types
+        cfg = T.LiveConnectConfig(response_modalities=["TEXT"],
+                                  input_audio_transcription=T.AudioTranscriptionConfig(language_codes=["mn-MN"]))
+        parts, state = [], {"last": time.perf_counter()}
+        async with self.client.aio.live.connect(model=self.model, config=cfg) as session:
+            t0 = time.perf_counter()
+
+            async def send():
+                step = 3200                       # 100 ms of 16 kHz 16-bit mono
+                for i in range(0, len(pcm), step):
+                    await session.send_realtime_input(
+                        audio=T.Blob(data=pcm[i:i + step], mime_type="audio/pcm;rate=16000"))
+                    await asyncio.sleep(0.1 / self.speed if self.speed else 0)
+                await session.send_realtime_input(audio_stream_end=True)
+                state["last"] = time.perf_counter()
+
+            async def receive():
+                while True:                       # receive() ends at each turn; keep listening
+                    async for resp in session.receive():
+                        sc = getattr(resp, "server_content", None)
+                        tr = getattr(sc, "input_transcription", None) if sc else None
+                        if tr is not None and getattr(tr, "text", None):
+                            parts.append(tr.text.strip())
+                            state["got"] = time.perf_counter()
+                        state["last"] = time.perf_counter()
+
+            sender, receiver = asyncio.create_task(send()), asyncio.create_task(receive())
+            while True:
+                await asyncio.sleep(0.25)
+                now = time.perf_counter()
+                if receiver.done() and receiver.exception():
+                    raise receiver.exception()
+                if sender.done() and now - state["last"] > self.IDLE_S or now - t0 > self.MAX_S:
+                    break
+            receiver.cancel()
+            if sender.done() and sender.exception():
+                raise sender.exception()
+            secs = state.get("got", state["last"]) - t0
+        return " ".join(p for p in parts if p), secs
+
+
 BACKENDS = {"whisper": WhisperBackend, "mms": MMSBackend,
-            "omni_ctc": OmniCTCBackend, "omni_llm": OmniLLMBackend, "gemini": GeminiBackend}
+            "omni_ctc": OmniCTCBackend, "omni_llm": OmniLLMBackend, "gemini": GeminiBackend,
+            "gemini_live": GeminiLiveBackend}
 
 
 # --------------------------------------------------------------------------- #
@@ -443,6 +530,8 @@ def main():
     p.add_argument("--lm-beta", type=float, default=1.0, help="word insertion bonus")
     p.add_argument("--lm-beam", type=int, default=64)
     p.add_argument("--tag", default="", help="suffix for the output folder, e.g. b1_c6-12 (settings tests)")
+    p.add_argument("--live-speed", type=float, default=0,
+                   help="gemini-3.5-transcribe-live: stream at N x real time (0 = as fast as possible)")
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--device-id", default="")
     p.add_argument("--run-id", default="")
@@ -482,6 +571,8 @@ def main():
         try:
             audio = load_audio(f)
             text, secs = timed(backend.transcribe, audio)
+            if getattr(backend, "measured_s", None) is not None:   # backend's own timing (e.g. Live API)
+                secs, backend.measured_s = backend.measured_s, None
             write(out / f"{f.stem}.txt", text)
             audio_s = len(audio) / SR
             timings[f.stem] = {"file": f.stem, "audio_s": round(audio_s, 3), "seconds": round(secs, 3),
