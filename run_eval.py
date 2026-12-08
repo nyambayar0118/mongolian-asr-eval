@@ -733,6 +733,9 @@ def main():
             text, secs = timed(backend.transcribe, audio)
             if getattr(backend, "measured_s", None) is not None:   # backend's own timing (e.g. Live API)
                 secs, backend.measured_s = backend.measured_s, None
+            if text and sum(text.count(ch) for ch in "ÐÑÒÓ") > 0.2 * len(text):   # UTF-8 read as Latin-1
+                raise RuntimeError("output looks like garbled encoding (Ð/Ñ characters) - not saved; "
+                                   f"first chars: {text[:40]!r}")
             write(out / f"{f.stem}.txt", text)
             audio_s = len(audio) / SR
             timings[f.stem] = {"file": f.stem, "audio_s": round(audio_s, 3), "seconds": round(secs, 3),
