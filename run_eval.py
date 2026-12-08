@@ -293,10 +293,13 @@ class GeminiBackend:
         if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
             raise SystemExit("Set GEMINI_API_KEY")
         t0 = time.perf_counter()
-        self.client, self.types, self.model = genai.Client(), types, cfg["id"]
+        self.asr = "transcribe" in cfg["id"]
+        # the Interactions API (used by gemini-3.5-transcribe) is only on v1beta
+        http = types.HttpOptions(api_version="v1beta") if self.asr else None
+        self.client, self.types, self.model = genai.Client(http_options=http), types, cfg["id"]
+        self.model_names = [cfg["id"], cfg["id"] + "-preview"] if self.asr else [cfg["id"]]
         self.load_s = time.perf_counter() - t0
         self.precision, self.accel = "—", "API"
-        self.asr = "transcribe" in self.model
         self.thinking = not self.asr  # try thinking_level="low"; dropped if the model rejects it
         self.tokens = {"in": 0, "out": 0, "thinking": 0}
         self.quota_gone = False
@@ -368,7 +371,7 @@ class GeminiBackend:
             for attempt in range(6):
                 try:
                     it = self.client.interactions.create(
-                        model=self.model,
+                        model=self.model_names[0],
                         input=[{"type": "audio", "uri": f.uri, "mime_type": f.mime_type or "audio/wav"}],
                         generation_config={"transcription_config": {"language_codes": ["mn-MN"]}},
                     )
@@ -378,7 +381,11 @@ class GeminiBackend:
                     if "PerDay" in msg or "per day" in msg.lower():
                         self.quota_gone = True
                         raise RuntimeError("daily quota exhausted: " + msg[:300])
-                    if attempt == 5 or "400" in msg:
+                    if ("404" in msg or "not_found" in msg.lower()) and len(self.model_names) > 1:
+                        print(f"  {self.model_names[0]} not found, trying {self.model_names[1]}", flush=True)
+                        self.model_names.pop(0)    # e.g. gemini-3.5-transcribe-preview
+                        continue
+                    if attempt == 5 or "400" in msg or "404" in msg:
                         raise
                     time.sleep(60 if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) else delay)
                     delay = min(delay * 2, 60)
