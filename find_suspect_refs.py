@@ -15,7 +15,7 @@ For every clip it computes (after the same normalisation as the CER/WER scoring)
   flags        digits, Latin letters, [?] / brackets, repeated words, empty reference
 
 Writes suspects.csv (all clips, most suspicious first) with the reference and the model output closest
-to the others, so you can listen and fix.
+to the others ("closest model output"), so you can listen and fix.
 
 Usage:
   python find_suspect_refs.py --outputs ..\comparison --refs <refs folder> --audio <audio folder>
@@ -124,7 +124,9 @@ def main():
             "flags": ", ".join(flags(raw, ref)),
             "audio": str(audio.get(c, "")),
             "reference": raw,
-            f"closest model output ({'/'.join(names)})": f"[{central}] {read(dirs[central] / f'{c}.txt')}",
+            "models compared": len(names),
+            "closest model": central,
+            "closest model output": read(dirs[central] / f"{c}.txt"),
         })
     if not rows:
         raise SystemExit("No clips with references and model outputs found.")
