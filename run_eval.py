@@ -303,16 +303,13 @@ class GeminiBackend:
 
     @property
     def note(self):
-        mode = "VERBATIM, mn-MN" if self.asr else "prompted (numbers as words), temperature 0"
+        mode = "Interactions API, verbatim (default), mn-MN, incl. file upload time" if self.asr else "prompted (numbers as words), temperature 0"
         t = self.tokens
         return (f"Gemini API, {mode}, whole clip per request; tokens in {t['in']}, out {t['out']}, "
                 f"thinking {t['thinking']}; хугацаанд сүлжээний саатал орсон")
 
     def _config(self):
         T = self.types
-        if self.asr:
-            return T.GenerateContentConfig(audio_transcription_config=T.AudioTranscriptionConfig(
-                language_codes=["mn-MN"], mode="VERBATIM"))
         if self.thinking:
             return T.GenerateContentConfig(temperature=0.0, thinking_config=T.ThinkingConfig(thinking_level="low"))
         return T.GenerateContentConfig(temperature=0.0)
@@ -324,8 +321,10 @@ class GeminiBackend:
             raise RuntimeError("daily quota exhausted - rerun later (finished clips are kept)")
         buf = io.BytesIO()
         sf.write(buf, audio, SR, format="WAV", subtype="PCM_16")
+        if self.asr:
+            return self._transcribe_asr(buf)
         part = self.types.Part.from_bytes(data=buf.getvalue(), mime_type="audio/wav")
-        contents = [part] if self.asr else [GEMINI_PROMPT, part]
+        contents = [GEMINI_PROMPT, part]
         delay = 5.0
         for attempt in range(6):
             try:
@@ -351,6 +350,48 @@ class GeminiBackend:
             self.tokens["thinking"] += getattr(u, "thoughts_token_count", 0) or 0
         text = (resp.text or "").strip()
         return "" if text == "<NO_SPEECH>" else text
+
+    def _transcribe_asr(self, buf):
+        """gemini-3.5-transcribe: Interactions API, uploaded file, language mn-MN, default (verbatim) mode."""
+        if not hasattr(self.client, "interactions"):
+            raise SystemExit("google-genai is too old for gemini-3.5-transcribe: pip install -U google-genai")
+        buf.seek(0)
+        f = self.client.files.upload(file=buf, config={"mime_type": "audio/wav"})
+        for _ in range(30):                      # wait until the upload is processed
+            state = str(getattr(f, "state", "ACTIVE"))
+            if "PROCESSING" not in state:
+                break
+            time.sleep(1)
+            f = self.client.files.get(name=f.name)
+        delay = 5.0
+        try:
+            for attempt in range(6):
+                try:
+                    it = self.client.interactions.create(
+                        model=self.model,
+                        input=[{"type": "audio", "uri": f.uri, "mime_type": f.mime_type or "audio/wav"}],
+                        generation_config={"transcription_config": {"language_codes": ["mn-MN"]}},
+                    )
+                    break
+                except Exception as ex:
+                    msg = f"{type(ex).__name__}: {ex}"
+                    if "PerDay" in msg or "per day" in msg.lower():
+                        self.quota_gone = True
+                        raise RuntimeError("daily quota exhausted: " + msg[:300])
+                    if attempt == 5 or "400" in msg:
+                        raise
+                    time.sleep(60 if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) else delay)
+                    delay = min(delay * 2, 60)
+        finally:
+            try:
+                self.client.files.delete(name=f.name)
+            except Exception:
+                pass
+        u = getattr(it, "usage", None) or getattr(it, "usage_metadata", None)
+        if u:
+            self.tokens["in"] += getattr(u, "total_input_tokens", 0) or getattr(u, "prompt_token_count", 0) or 0
+            self.tokens["out"] += getattr(u, "total_output_tokens", 0) or getattr(u, "candidates_token_count", 0) or 0
+        return (getattr(it, "output_text", "") or "").strip()
 
 
 BACKENDS = {"whisper": WhisperBackend, "mms": MMSBackend,
