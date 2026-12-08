@@ -348,9 +348,10 @@ fillers removed, ё→е). CER/WER are clip averages (same as the results sheet)
     rows = [{"model": m, **{f"part {k + 1}": bar(pos_rates[m][k], vmax, 80) for k in range(POS_BINS)}} for m in order]
     parts.append(table(rows, ["model"] + [f"part {k + 1}" for k in range(POS_BINS)]))
 
-    parts.append("<h2>6. By video (CER %)</h2>")
     vids = sorted({r["video"] for r in per_video_rows})
+    pvw = {(r["model"], r["video"]): r["wer"] for r in per_video_rows}
     pv = {(r["model"], r["video"]): r["cer"] for r in per_video_rows}
+    parts.append("<h2>6. By video (CER %)</h2>")
     nclips = {r["video"]: r["clips"] for r in per_video_rows}
     vlink = lambda v: (f'<a href="{html.escape(info[v]["url"])}">{html.escape(v)}</a>'
                        if info.get(v, {}).get("url") else v)
@@ -360,6 +361,12 @@ fillers removed, ё→е). CER/WER are clip averages (same as the results sheet)
     rows.sort(key=lambda r: -statistics.mean(r[m] for m in order if r[m] != ""))
     vcols = ["video"] + (["type"] if vtype else []) + (["title"] if info else []) + ["clips"] + order
     parts.append('<p class="note">Hardest videos first.</p>' + table(rows, vcols))
+    parts.append("<h2>6b. By video (WER %)</h2>")
+    rows_w = [{**{k: r[k] for k in ("video", "type", "title", "clips")}, **{m: pvw.get((m, v), "") for m in order}}
+              for v, r in ((v, {"video": vlink(v), "type": vtype.get(v, ""),
+                                "title": info.get(v, {}).get("title", "")[:70], "clips": nclips[v]}) for v in vids)]
+    rows_w.sort(key=lambda r: -statistics.mean(r[m] for m in order if r[m] != ""))
+    parts.append('<p class="note">Hardest videos first.</p>' + table(rows_w, vcols))
     if vtype:
         parts.append("<h3>By video type (CER % / WER %)</h3>")
         bytype = defaultdict(lambda: defaultdict(list))
