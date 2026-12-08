@@ -418,22 +418,30 @@ class GeminiLiveBackend:
         if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
             raise SystemExit("Set GEMINI_API_KEY")
         t0 = time.perf_counter()
-        self.client, self.types, self.model = genai.Client(), types, cfg["id"]
+        self.genai, self.types, self.model = genai, types, cfg["id"]
+        # (API version, model name) to try; the WebSocket returns HTTP 404 for a wrong combination
+        self.routes = [("v1beta", cfg["id"]), ("v1alpha", cfg["id"]),
+                       ("v1beta", cfg["id"] + "-preview"), ("v1alpha", cfg["id"] + "-preview")]
+        self._set_route()
         self.load_s = time.perf_counter() - t0
         self.precision, self.accel = "—", "API"
         self.speed = args.live_speed
         self.measured_s = None
 
+    def _set_route(self):
+        ver, self.model = self.routes[0]
+        self.client = self.genai.Client(http_options=self.types.HttpOptions(api_version=ver))
+
     @property
     def note(self):
         pace = f"streamed at {self.speed:g}x real time" if self.speed else "streamed as fast as possible"
-        return f"Gemini Live API, mn-MN, {pace}, 100 ms PCM chunks; хугацаанд сүлжээний саатал орсон"
+        return f"Gemini Live API ({self.routes[0][0]}, {self.model}), mn-MN, {pace}, 100 ms PCM chunks; хугацаанд сүлжээний саатал орсон"
 
     def transcribe(self, audio):
         import asyncio
         pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
         last_err = None
-        for attempt in range(4):
+        for attempt in range(7):
             try:
                 text, secs = asyncio.run(self._run(pcm))
                 self.measured_s = secs
@@ -441,6 +449,11 @@ class GeminiLiveBackend:
             except Exception as ex:
                 last_err = ex
                 msg = str(ex)
+                if "404" in msg and len(self.routes) > 1:
+                    self.routes.pop(0)
+                    self._set_route()
+                    print(f"  WebSocket 404 - trying API {self.routes[0][0]}, model {self.model}", flush=True)
+                    continue
                 time.sleep(60 if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) else 5 * (attempt + 1))
         raise last_err
 
