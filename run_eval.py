@@ -566,7 +566,8 @@ class SpeechmaticsBackend:
             if time.perf_counter() - t0 > 900:
                 raise RuntimeError(f"Speechmatics job {job} still '{st}' after 15 min")
             wait = min(wait * 1.5, 5.0)
-        text = self._request("GET", f"/jobs/{job}/transcript", params={"format": "txt"}).text
+        # the txt response has no charset header, so requests would guess Latin-1: decode as UTF-8 ourselves
+        text = self._request("GET", f"/jobs/{job}/transcript", params={"format": "txt"}).content.decode("utf-8")
         try:
             self._request("DELETE", f"/jobs/{job}")        # don't keep the audio on their side
         except Exception:
