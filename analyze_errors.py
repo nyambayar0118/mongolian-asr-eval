@@ -19,6 +19,11 @@ Usage:
   pip install rapidfuzz
   python analyze_errors.py --outputs outputs outputs_big outputs_gemini --refs data/refs -o error_report
   python analyze_errors.py --outputs outputs --refs data/refs --models gemini-3.8-flash omni-llm-3b buzzasr
+
+Video titles and types (optional):
+  --metadata dataset/metadata.csv        adds titles + links (from mn-asr-dataset.py)
+  --video-types video_types.csv          columns video_id,type -> adds a "by video type" table.
+  Every run writes <out>/video_types_template.csv: fill in the "type" column and pass it back.
 """
 import argparse
 import csv
@@ -137,8 +142,23 @@ def main():
     p.add_argument("--models", nargs="*", default=[], help="only these model folders (default: all found)")
     p.add_argument("-o", "--out", default="error_report")
     p.add_argument("--examples", type=int, default=5, help="worst clips shown aligned per model")
+    p.add_argument("--metadata", nargs="*", default=[],
+                   help="metadata.csv from mn-asr-dataset.py (or subset.csv): adds video titles and links")
+    p.add_argument("--video-types", default="",
+                   help="CSV with columns video_id,type (e.g. news, interview, podcast) - adds a 'by type' table. "
+                        "A template is written to <out>/video_types_template.csv")
     args = p.parse_args()
 
+    info = {}                                            # video_id -> title, url
+    for mp in args.metadata:
+        with open(mp, encoding="utf-8-sig") as fh:
+            for r in csv.DictReader(fh):
+                if r.get("video_id"):
+                    info.setdefault(r["video_id"], {"title": r.get("title", ""), "url": r.get("url", "")})
+    vtype = {}
+    if args.video_types:
+        with open(args.video_types, encoding="utf-8-sig") as fh:
+            vtype = {r["video_id"].strip(): r["type"].strip() for r in csv.DictReader(fh) if r.get("type", "").strip()}
     refs = {f.stem: normalize(read(f)) for f in Path(args.refs).glob("*.txt")}
     refs = {k: v for k, v in refs.items() if v}
     models = find_models(args.outputs, refs, set(args.models))
@@ -245,6 +265,10 @@ def main():
             w.writerows(rows)
 
     save("summary.csv", summary, list(summary[0]))
+    all_vids = sorted({video_of(c) for c in refs})
+    save("video_types_template.csv",
+         [{"video_id": v, "title": info.get(v, {}).get("title", ""), "url": info.get(v, {}).get("url", ""),
+           "type": vtype.get(v, "")} for v in all_vids], ["video_id", "title", "url", "type"])
     save("per_clip.csv", per_clip, ["model", "clip", "video", "cer", "wer"])
     save("per_video.csv", per_video_rows, ["model", "video", "clips", "cer", "wer"])
     save("char_confusions.csv",
@@ -327,9 +351,29 @@ fillers removed, ё→е). CER/WER are clip averages (same as the results sheet)
     parts.append("<h2>6. By video (CER %)</h2>")
     vids = sorted({r["video"] for r in per_video_rows})
     pv = {(r["model"], r["video"]): r["cer"] for r in per_video_rows}
-    rows = [{"video": v, **{m: pv.get((m, v), "") for m in order}} for v in vids]
+    nclips = {r["video"]: r["clips"] for r in per_video_rows}
+    vlink = lambda v: (f'<a href="{html.escape(info[v]["url"])}">{html.escape(v)}</a>'
+                       if info.get(v, {}).get("url") else v)
+    rows = [{"video": vlink(v), "type": vtype.get(v, ""),
+             "title": info.get(v, {}).get("title", "")[:70], "clips": nclips[v],
+             **{m: pv.get((m, v), "") for m in order}} for v in vids]
     rows.sort(key=lambda r: -statistics.mean(r[m] for m in order if r[m] != ""))
-    parts.append('<p class="note">Hardest videos first.</p>' + table(rows, ["video"] + order))
+    vcols = ["video"] + (["type"] if vtype else []) + (["title"] if info else []) + ["clips"] + order
+    parts.append('<p class="note">Hardest videos first.</p>' + table(rows, vcols))
+    if vtype:
+        parts.append("<h3>By video type (CER % / WER %)</h3>")
+        bytype = defaultdict(lambda: defaultdict(list))
+        for r in per_clip:
+            bytype[vtype.get(r["video"], "(no type)")][r["model"]].append((r["cer"], r["wer"]))
+        rows = []
+        for t, d in sorted(bytype.items()):
+            row = {"type": t, "videos": sum(1 for v in vids if vtype.get(v, "(no type)") == t),
+                   "clips": len(next(iter(d.values())))}
+            for m in order:
+                if d.get(m):
+                    row[m] = f"{statistics.mean(x[0] for x in d[m]):.1f} / {statistics.mean(x[1] for x in d[m]):.1f}"
+            rows.append(row)
+        parts.append(table(rows, ["type", "videos", "clips"] + order))
 
     parts.append("<h2>7. Hardest clips for all models</h2>")
     rows = [{"clip": c, "mean CER %": round(statistics.mean(v), 1), "best model": f"{best_of[c][0]} ({best_of[c][1]:.1f})",
