@@ -13,6 +13,7 @@ Evaluation of speech recognition (ASR) models on spontaneous Mongolian (Khalkha,
 | `asr_kaggle_buzzasr_settings.ipynb` | Kaggle notebook: BuzzASR beam size × chunk length comparison |
 | `asr_kaggle_gemini.ipynb` | Kaggle notebook: Gemini API (3.8 Flash / 3.5 Transcribe) on the test clips |
 | `sample_subset.py` | Picks a balanced ~1 h subset (equal minutes per video, spread over each recording) from a Gemini-transcribed `metadata.csv` |
+| `asr_kaggle_top5_1h.ipynb` | Kaggle notebook: re-test the best models on the 1-hour Gemini-transcribed set |
 | `build_lm.py` | Builds Mongolian KenLM models (Wikipedia + HPLT web text, test transcripts excluded) |
 | `lm_decode.py` | KenLM beam-search decoding for CTC models (pyctcdecode), used by `run_eval.py --lm` |
 
