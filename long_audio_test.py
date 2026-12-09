@@ -16,6 +16,11 @@ Usage (PowerShell, same environment as run_eval.py; needs yt-dlp + ffmpeg):
   python long_audio_test.py https://youtu.be/VYBtlGHKEmE --model chimege-long `
       --refs-dir "C:\...\audio-subtitles" --clip-outputs outputs\chimege-long
 
+Local models (e.g. on Kaggle) work the same way; they cut the audio at pauses into their usual chunks
+internally (Omnilingual 15-25 s, Whisper 6-12 s), so any length works:
+  python long_audio_test.py VYBtlGHKEmE.wav --model omni-llm-3b --refs-dir refs
+  python long_audio_test.py VYBtlGHKEmE.wav --model mms-1b-all --lm lm_dir --refs-dir refs
+
 Outputs (in long_test/<video id>/):
   <id>.wav  <model>.txt (full transcript)  report.txt  spot_check.csv
 """
@@ -31,12 +36,12 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from main import SR, normalize, score
+from main import SR, cuda_sync, hardware_note, normalize, peak_ram_gb, peak_vram_gb, score
 from run_eval import MODELS, BACKENDS, segments
 
 PRICE_PER_HOUR = {"chimege-long": (3000, "₮"), "speechmatics": (0.77, "$"), "gpt-transcribe": (0.27, "$"),
                   "gemini-3.8-flash": (0.20, "$")}
-LONG_OK = ["chimege-long", "speechmatics", "gpt-transcribe", "gemini-3.8-flash"]
+API_FAMILIES = {"chimege", "chimege_long", "speechmatics", "openai", "gemini", "gemini_live"}
 
 
 def download(url, out_dir):
@@ -74,7 +79,15 @@ def locate(ref_norm, hyp_norm):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("source", help="YouTube URL or local audio file")
-    p.add_argument("--model", default="chimege-long", choices=LONG_OK)
+    p.add_argument("--model", default="chimege-long", choices=sorted(MODELS))
+    p.add_argument("--lm", default="", help="KenLM folder (CTC models only), as in run_eval.py")
+    p.add_argument("--lm-alpha", type=float, default=0.5)
+    p.add_argument("--lm-beta", type=float, default=1.0)
+    p.add_argument("--lm-beam", type=int, default=64)
+    p.add_argument("--batch", type=int, default=0)
+    p.add_argument("--beams", type=int, default=4)
+    p.add_argument("--chunk", type=float, nargs=2, default=None)
+    p.add_argument("--omni-dir", default="")
     p.add_argument("--out", default="long_test")
     p.add_argument("--refs-dir", default="", help="reference .txt folder of the 120-clip test set")
     p.add_argument("--clip-outputs", default="", help="the same model's clip-by-clip outputs (for comparison)")
@@ -111,13 +124,22 @@ def main():
 
     # backend (whole file per request; longer network timeouts for big uploads)
     cfg = MODELS[args.model]
+    is_api = cfg["family"] in API_FAMILIES
+    name = args.model + ("+lm" if args.lm else "")
     bargs = SimpleNamespace(chimege_long_url=args.chimege_long_url, chimege_poll_url=args.chimege_poll_url,
+                            chimege_url="https://api.chimege.com/v1.2/transcribe",
                             sm_url=args.sm_url, sm_operating_point=args.sm_operating_point,
-                            beams=4, batch=1, chunk=None, lm="", live_speed=0)
+                            beams=args.beams, batch=args.batch, chunk=args.chunk, lm=args.lm,
+                            lm_alpha=args.lm_alpha, lm_beta=args.lm_beta, lm_beam=args.lm_beam,
+                            live_speed=0, omni_dir=args.omni_dir, out_dir=str(out / "outputs"))
+    print(f"Loading {name} ...", flush=True)
     backend = BACKENDS[cfg["family"]](cfg, bargs)
     backend.timeout, backend.max_wait = 1800, 3 * 3600
+    if not is_api and not getattr(backend, "skip_warmup", False):
+        backend.transcribe(audio[: 5 * SR])          # warm-up, not timed
+        cuda_sync()
 
-    if size_mb > args.max_mb:
+    if is_api and size_mb > args.max_mb:
         part = args.max_part_min * 60
         parts = segments(audio, (part * 0.8, part))
         print(f"WAV > {args.max_mb:.0f} MB -> {len(parts)} parts of up to {args.max_part_min:.0f} min (cut at pauses)")
@@ -128,18 +150,25 @@ def main():
         ts = time.perf_counter()
         print(f"  part {i}/{len(parts)} ({len(seg) / SR / 60:.1f} min) uploading + transcribing ...", flush=True)
         texts.append(backend.transcribe(seg))
+        cuda_sync()
         print(f"    done in {time.perf_counter() - ts:.0f} s, {len(texts[-1])} characters", flush=True)
     proc = time.perf_counter() - t0
     full = "\n".join(t for t in texts if t)
-    (out / f"{args.model}.txt").write_text(full + "\n", encoding="utf-8")
+    (out / f"{name}.txt").write_text(full + "\n", encoding="utf-8")
 
     price, cur = PRICE_PER_HOUR.get(args.model, (None, ""))
-    cost = f"{price * dur / 3600:,.2f} {cur}" if price else "—"
+    cost = f"{price * dur / 3600:,.2f} {cur}" if price else ("— (own hardware)" if not is_api else "—")
+    mem = peak_vram_gb() if not is_api and cfg["family"] != "omni_ctc" else peak_ram_gb()
+    how = (f"sent as {len(parts)} request(s)" if is_api else
+           f"processed locally in {getattr(backend, 'chunk', cfg['chunk'])} s chunks cut at pauses")
     lines = [
         f"Video: {vid}  {title}",
-        f"Model: {args.model}",
-        f"Audio: {dur / 60:.1f} min ({size_mb:.0f} MB WAV), sent as {len(parts)} request(s)",
-        f"Processing (upload + queue + transcription): {proc:.0f} s  ->  RTF {proc / dur:.3f}",
+        f"Model: {name}   ({getattr(backend, 'note', '')})",
+        f"Audio: {dur / 60:.1f} min ({size_mb:.0f} MB WAV), {how}",
+        (f"Processing (upload + queue + transcription): {proc:.0f} s  ->  RTF {proc / dur:.3f}" if is_api else
+         f"Processing: {proc:.0f} s  ->  RTF {proc / dur:.3f}   (model load {backend.load_s:.0f} s, not included)"),
+        f"Peak memory: {mem:.2f} GB" if mem else "Peak memory: —",
+        f"Hardware: {hardware_note()}",
         f"Transcript: {len(full)} characters, {len(full.split())} words  ({len(full.split()) / (dur / 60):.0f} words/min)",
         f"Estimated cost: {cost}  (from the per-hour price measured in the 120-clip test)",
     ]
@@ -162,7 +191,7 @@ def main():
             row["long transcript (matched part)"] = seg_text[:300]
             rows.append(row)
         if rows:
-            with open(out / "spot_check.csv", "w", newline="", encoding="utf-8-sig") as f:
+            with open(out / f"spot_check_{name}.csv", "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
                 w.writeheader()
                 w.writerows(rows)
@@ -183,7 +212,8 @@ def main():
 
     report = "\n".join(lines)
     (out / "report.txt").write_text(report + "\n", encoding="utf-8")
-    (out / "report.json").write_text(json.dumps({"video": vid, "model": args.model, "minutes": dur / 60,
+    (out / f"report_{name}.txt").write_text(report + "\n", encoding="utf-8")
+    (out / f"report_{name}.json").write_text(json.dumps({"video": vid, "model": name, "minutes": dur / 60,
                                                  "processing_s": proc, "rtf": proc / dur, "parts": len(parts),
                                                  "spot_check": rows}, ensure_ascii=False, indent=1),
                                      encoding="utf-8")
