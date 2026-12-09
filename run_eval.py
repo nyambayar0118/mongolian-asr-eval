@@ -542,7 +542,7 @@ class SpeechmaticsBackend:
     def _request(self, method, path, **kw):
         delay = 5
         for attempt in range(6):
-            r = self.http.request(method, self.url + path, timeout=120, **kw)
+            r = self.http.request(method, self.url + path, timeout=getattr(self, "timeout", 120), **kw)
             if r.status_code in (429, 500, 502, 503, 504) and attempt < 5:
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
@@ -569,7 +569,7 @@ class SpeechmaticsBackend:
                 break
             if st in ("rejected", "deleted", "expired"):
                 raise RuntimeError(f"Speechmatics job {job} {st}")
-            if time.perf_counter() - t0 > 900:
+            if time.perf_counter() - t0 > getattr(self, "max_wait", 900):
                 raise RuntimeError(f"Speechmatics job {job} still '{st}' after 15 min")
             wait = min(wait * 1.5, 5.0)
         # the txt response has no charset header, so requests would guess Latin-1: decode as UTF-8 ourselves
@@ -675,7 +675,7 @@ class ChimegeLongBackend:
     def _call(self, method, url, **kw):
         delay = 3
         for attempt in range(6):
-            r = self.http.request(method, url, timeout=120, **kw)
+            r = self.http.request(method, url, timeout=getattr(self, "timeout", 120), **kw)
             if r.status_code in (429, 500, 502, 503, 504) and attempt < 5:
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
@@ -725,7 +725,7 @@ class ChimegeLongBackend:
                 return " ".join((self._text(j) or "").split())
             if isinstance(j, dict) and str(j.get("status", "")).lower() in ("failed", "error"):
                 raise RuntimeError(f"Chimege job {uuid} failed: {str(j)[:200]}")
-            if time.perf_counter() - t0 > 900:
+            if time.perf_counter() - t0 > getattr(self, "max_wait", 900):
                 raise RuntimeError(f"Chimege job {uuid} not done after 15 min: {str(j)[:200]}")
             wait = min(wait * 1.5, 5.0)
 

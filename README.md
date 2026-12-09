@@ -16,6 +16,7 @@ Evaluation of speech recognition (ASR) models on spontaneous Mongolian (Khalkha,
 | `asr_kaggle_top5_1h.ipynb` | Kaggle notebook: re-test the best models on the 1-hour Gemini-transcribed set |
 | `analyze_errors.py` | Error analysis across models: error types, ө/ү, letter/word confusions, position in clip, per video, hardest clips → `report.html` |
 | `find_suspect_refs.py` | Ranks reference transcripts that good models agree against (likely wrong references) — re-check those by ear |
+| `long_audio_test.py` | Long-audio test: a whole YouTube video in one request (Chimege long, Speechmatics …), time/RTF/cost + spot-check against the test-set clips of that video |
 | `build_lm.py` | Builds Mongolian KenLM models (Wikipedia + HPLT web text, test transcripts excluded) |
 | `lm_decode.py` | KenLM beam-search decoding for CTC models (pyctcdecode), used by `run_eval.py --lm` |
 
